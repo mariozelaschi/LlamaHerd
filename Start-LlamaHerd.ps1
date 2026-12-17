@@ -3,6 +3,7 @@
 # --- Paths ---
 $SettingsPath  = Join-Path $PSScriptRoot "settings.json"
 $ModelsCfgPath = Join-Path $PSScriptRoot "models.json"
+$PresetsPath   = Join-Path $PSScriptRoot "presets.ini"
 $UpdatePath    = Join-Path $PSScriptRoot "update.json"
 $LogPath       = Join-Path $PSScriptRoot "llamaherd.log"
 $ServerLogPath = Join-Path $PSScriptRoot "llama-server.log"
@@ -20,7 +21,6 @@ $script:Mutex         = $null
 $script:MutexOwned    = $false
 $script:ApiHeaders    = @{ "User-Agent" = "LlamaHerd" }
 $script:Settings      = $null
-$script:PresetsPath   = $null
 $script:ServerProcess = $null
 $script:LoadedModels  = @()
 $script:IsBusy        = $false
@@ -30,17 +30,6 @@ $script:Icons         = @{}
 $script:NotifyIcon    = $null
 $script:HttpClient    = [System.Net.Http.HttpClient]::new()
 $script:HttpClient.Timeout = [TimeSpan]::FromSeconds(15)
-
-function Load-Settings {
-    if (-not (Test-Path $SettingsPath)) { throw "Settings file not found: $SettingsPath" }
-    $script:Settings = Get-Content $SettingsPath -Raw | ConvertFrom-Json
-    $script:PresetsPath = Join-Path $script:Settings.llamaDir "presets.ini"
-
-    $script:ApiHeaders = @{ "User-Agent" = "LlamaHerd" }
-    if ($script:Settings.githubToken) {
-        $script:ApiHeaders["Authorization"] = "Bearer $($script:Settings.githubToken)"
-    }
-}
 
 function Trim-LogFile {
     if ((Test-Path $LogPath) -and ((Get-Item $LogPath).Length -gt 524288)) {
@@ -54,6 +43,62 @@ function Write-Log {
     $line = "[{0}] {1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $Message
     Write-Host $line
     Add-Content -Path $LogPath -Value $line
+}
+
+function Load-Settings {
+    $missing = @()
+    if (-not (Test-Path $SettingsPath))  { $missing += "settings.json" }
+    if (-not (Test-Path $ModelsCfgPath)) { $missing += "models.json" }
+    if ($missing.Count -gt 0) {
+        throw "Missing configuration file(s): $($missing -join ', '). Copy or rename settings.example.json and models.example.json, edit them, and run LlamaHerd again."
+    }
+
+    try {
+        $cfg = Get-Content $SettingsPath -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw "Invalid JSON in settings.json: $($_.Exception.Message)"
+    }
+
+    try {
+        $null = Get-Content $ModelsCfgPath -Raw | ConvertFrom-Json
+    }
+    catch {
+        throw "Invalid JSON in models.json: $($_.Exception.Message)"
+    }
+
+    if ([string]::IsNullOrWhiteSpace($cfg.buildTarget)) {
+        throw "settings.json is missing a valid 'buildTarget'."
+    }
+
+    $defaultCacheDir = Join-Path $env:LOCALAPPDATA "llama.cpp"
+    if ([string]::IsNullOrWhiteSpace($cfg.modelsDir)) {
+        $cfg | Add-Member -NotePropertyName modelsDir -NotePropertyValue $defaultCacheDir -Force
+    }
+    if ([string]::IsNullOrWhiteSpace($cfg.llamaDir)) {
+        $cfg | Add-Member -NotePropertyName llamaDir -NotePropertyValue (Join-Path $defaultCacheDir "bin") -Force
+    }
+
+    $script:Settings = $cfg
+
+    $script:ApiHeaders = @{ "User-Agent" = "LlamaHerd" }
+    if ($script:Settings.githubToken) {
+        $script:ApiHeaders["Authorization"] = "Bearer $($script:Settings.githubToken)"
+    }
+
+    if ($script:Settings.apiKey) {
+        $script:HttpClient.DefaultRequestHeaders.Authorization =
+            [System.Net.Http.Headers.AuthenticationHeaderValue]::new("Bearer", $script:Settings.apiKey)
+    }
+    else {
+        $script:HttpClient.DefaultRequestHeaders.Authorization = $null
+    }
+}
+
+function Get-LocalHost {
+    $h = $script:Settings.bindHost
+    if ([string]::IsNullOrWhiteSpace($h) -or $h -in @("0.0.0.0", "*")) { return "127.0.0.1" }
+    return $h
 }
 
 function Get-LanIp {
@@ -80,7 +125,7 @@ function Open-WithEditor {
         Show-Balloon "LlamaHerd" "File not found: $(Split-Path $FilePath -Leaf)" ([System.Windows.Forms.ToolTipIcon]::Warning)
         return
     }
-    $editor = ($script:Settings.editor) ? $script:Settings.editor : "notepad.exe"
+    $editor = $script:Settings.editor
     try {
         Start-Process -FilePath $editor -ArgumentList "`"$FilePath`""
     }
@@ -144,8 +189,8 @@ function New-StatusIcon {
     $brush = [System.Drawing.SolidBrush]::new($BadgeColor)
     if ($loadedCustom) {
         $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(230, 15, 15, 15), 2)
-		$g.FillEllipse($brush, 15, 15, 15, 15)
-		$g.DrawEllipse($pen, 15, 15, 15, 15)
+        $g.FillEllipse($brush, 15, 15, 15, 15)
+        $g.DrawEllipse($pen, 15, 15, 15, 15)
     }
     else {
         $pen = [System.Drawing.Pen]::new([System.Drawing.Color]::FromArgb(180, 20, 20, 20), 2)
@@ -196,21 +241,39 @@ function Show-Balloon {
     }
 }
 
-# --- Auto-Update (Semantic Release -> Build -> Latest CUDA) ---
+# --- Auto-Update (Semantic Release -> Build -> Exact Windows Target) ---
 function Get-AssetFingerprint {
     param($Asset)
     return $Asset.digest ? [string]$Asset.digest : "$($Asset.size)_$($Asset.updated_at)"
 }
 
+function Get-LocalUpdateState {
+    if (-not (Test-Path $UpdatePath)) { return $null }
+    try {
+        return Get-Content $UpdatePath -Raw | ConvertFrom-Json
+    }
+    catch {
+        Write-Log "Ignoring unreadable update.json: $($_.Exception.Message)"
+        return $null
+    }
+}
+
 function Update-LlamaBinaries {
-    param([switch]$NotifyIfCurrent)
-    if ($script:IsBusy) { return $false }
-    $script:IsBusy = $true
+    param(
+        [switch]$NotifyIfCurrent,
+        [switch]$Internal
+    )
+    if (-not $Internal) {
+        if ($script:IsBusy) { return $false }
+        $script:IsBusy = $true
+    }
     Set-TrayState -State "Busy" -Tooltip "LlamaHerd: Checking updates..." -MenuLabel "Status: Checking GitHub updates..."
 
     $downloadedFiles = [System.Collections.Generic.List[string]]::new()
     try {
-        $repo = $script:Settings.githubRepo
+        $repo   = $script:Settings.githubRepo
+        $target = $script:Settings.buildTarget.Trim() -replace '^win-', ''
+
         $refs = @(Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/git/matching-refs/tags/v" -Headers $script:ApiHeaders -TimeoutSec 20)
         $semverTags = @($refs |
             ForEach-Object { $_.ref -replace '^refs/tags/', '' } |
@@ -244,45 +307,45 @@ function Update-LlamaBinaries {
             return $false
         }
 
-        $semanticTag = $semanticRelease.tag_name
-        $buildTag = (Invoke-RestMethod -Uri $nightlyAsset.browser_download_url -Headers $script:ApiHeaders -TimeoutSec 20).Trim()
+        $semanticTag  = $semanticRelease.tag_name
+        $buildTag     = (Invoke-RestMethod -Uri $nightlyAsset.browser_download_url -Headers $script:ApiHeaders -TimeoutSec 20).Trim()
         $buildRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/releases/tags/$buildTag" -Headers $script:ApiHeaders -TimeoutSec 20
 
-        $cudaMatches = foreach ($asset in $buildRelease.assets) {
-            if ($asset.name -match '^llama-.*-bin-win-cuda-(\d+\.\d+)-x64\.zip$') {
-                [PSCustomObject]@{ CudaVersion = [version]$Matches[1]; CudaString = $Matches[1]; Asset = $asset }
-            }
-        }
+        $llamaAsset = $buildRelease.assets | Where-Object {
+            $_.name -match "^llama-.*-bin-win-$([regex]::Escape($target))\.zip$"
+        } | Select-Object -First 1
 
-        if (-not $cudaMatches) {
-            Write-Log "No Windows CUDA x64 binary found in build $buildTag."
+        if (-not $llamaAsset) {
+            Write-Log "No Windows asset matching buildTarget '$target' found in build $buildTag."
+            if ($NotifyIfCurrent) { Show-Balloon "LlamaHerd" "No asset found for buildTarget '$target'." ([System.Windows.Forms.ToolTipIcon]::Warning) }
             return $false
         }
 
-        $bestCuda = $cudaMatches | Sort-Object CudaVersion -Descending | Select-Object -First 1
-        $llamaAsset = $bestCuda.Asset
-        $cudaVer = $bestCuda.CudaString
-        $cudartAsset = $buildRelease.assets | Where-Object { $_.name -match "^cudart-llama-bin-win-cuda-$([regex]::Escape($cudaVer))-x64\.zip$" } | Select-Object -First 1
-        $remoteCudartFp = $cudartAsset ? (Get-AssetFingerprint $cudartAsset) : ""
+        $runtimeAsset = $buildRelease.assets | Where-Object {
+            $_.name -match "^cudart-llama-bin-win-$([regex]::Escape($target))\.zip$"
+        } | Select-Object -First 1
+        $remoteRuntimeFp = $runtimeAsset ? (Get-AssetFingerprint $runtimeAsset) : ""
 
-        $localState = (Test-Path $UpdatePath) ? (Get-Content $UpdatePath -Raw | ConvertFrom-Json) : $null
+        $localState       = Get-LocalUpdateState
+        $serverExeMissing = -not (Test-Path (Join-Path $script:Settings.llamaDir "llama-server.exe"))
+        $targetChanged    = ($null -ne $localState) -and ($localState.build_target -ne $target)
 
-        $needLlama  = (-not $localState) -or ($localState.semantic_version -ne $semanticTag) -or ($localState.build_tag -ne $buildTag) -or ($localState.cuda_version -ne $cudaVer)
-        $needCudart = ($null -ne $cudartAsset) -and ((-not $localState) -or ($localState.cuda_version -ne $cudaVer) -or ($localState.cudart_fingerprint -ne $remoteCudartFp))
+        $needLlama   = $serverExeMissing -or (-not $localState) -or ($localState.semantic_version -ne $semanticTag) -or ($localState.build_tag -ne $buildTag) -or $targetChanged
+        $needRuntime = ($null -ne $runtimeAsset) -and ($serverExeMissing -or (-not $localState) -or $targetChanged -or ($localState.runtime_fingerprint -ne $remoteRuntimeFp))
 
-        if (-not $needLlama -and -not $needCudart) {
-            Write-Log "Up to date: $semanticTag ($buildTag, CUDA $cudaVer)."
-            if ($NotifyIfCurrent) { Show-Balloon "LlamaHerd" "Already up to date: $semanticTag (CUDA $cudaVer)" }
+        if (-not $needLlama -and -not $needRuntime) {
+            Write-Log "Up to date: $semanticTag ($buildTag, $target)."
+            if ($NotifyIfCurrent) { Show-Balloon "LlamaHerd" "Already up to date: $semanticTag ($target)" }
             return $false
         }
 
-        Write-Log "Updating to $semanticTag ($buildTag, CUDA $cudaVer)..."
+        Write-Log "Updating to $semanticTag ($buildTag, $target)..."
         Set-TrayState -State "Busy" -Tooltip "LlamaHerd: Downloading $semanticTag..." -MenuLabel "Status: Downloading $semanticTag..."
 
-        if ($needCudart) {
-            $zipPath = Join-Path $env:TEMP $cudartAsset.name
-            Write-Log "Downloading $($cudartAsset.name)..."
-            Invoke-WebRequest -Uri $cudartAsset.browser_download_url -OutFile $zipPath -Headers $script:ApiHeaders
+        if ($needRuntime) {
+            $zipPath = Join-Path $env:TEMP $runtimeAsset.name
+            Write-Log "Downloading $($runtimeAsset.name)..."
+            Invoke-WebRequest -Uri $runtimeAsset.browser_download_url -OutFile $zipPath -Headers $script:ApiHeaders
             $downloadedFiles.Add($zipPath)
         }
         if ($needLlama) {
@@ -295,21 +358,31 @@ function Update-LlamaBinaries {
         Set-TrayState -State "Busy" -Tooltip "LlamaHerd: Installing $semanticTag..." -MenuLabel "Status: Installing $semanticTag..."
         Stop-ExistingServer
 
+        if (-not (Test-Path $script:Settings.llamaDir)) {
+            New-Item -Path $script:Settings.llamaDir -ItemType Directory -Force | Out-Null
+        }
+        elseif ($targetChanged -or (-not $localState)) {
+            Write-Log "Cleaning old binaries in $($script:Settings.llamaDir) before extracting '$target'..."
+            Get-ChildItem -Path $script:Settings.llamaDir -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.Extension -in ".dll", ".exe" } |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+
         foreach ($zipPath in $downloadedFiles) {
             Write-Log "Extracting $(Split-Path $zipPath -Leaf) to $($script:Settings.llamaDir)..."
             Expand-Archive -Path $zipPath -DestinationPath $script:Settings.llamaDir -Force
         }
 
         [ordered]@{
-            semantic_version   = $semanticTag
-            build_tag          = $buildTag
-            cuda_version       = $cudaVer
-            cudart_fingerprint = $remoteCudartFp
-            updated_at         = (Get-Date -Format "o")
+            semantic_version    = $semanticTag
+            build_tag           = $buildTag
+            build_target        = $target
+            runtime_fingerprint = $remoteRuntimeFp
+            updated_at          = (Get-Date -Format "o")
         } | ConvertTo-Json | Set-Content -Path $UpdatePath
 
         Write-Log "Update completed successfully."
-        Show-Balloon "LlamaHerd Updated" "Installed $semanticTag (CUDA $cudaVer)."
+        Show-Balloon "LlamaHerd Updated" "Installed $semanticTag ($target)."
         return $true
     }
     catch {
@@ -321,20 +394,26 @@ function Update-LlamaBinaries {
         foreach ($zipPath in $downloadedFiles) {
             if (Test-Path $zipPath) { Remove-Item $zipPath -Force -ErrorAction SilentlyContinue }
         }
-        $script:IsBusy = $false
+        if (-not $Internal) { $script:IsBusy = $false }
     }
 }
 
 # --- Generate Presets INI ---
 function Build-PresetsIni {
     if (-not (Test-Path $ModelsCfgPath)) { throw "Models config not found: $ModelsCfgPath" }
+    if (-not (Test-Path $script:Settings.modelsDir)) {
+        New-Item -Path $script:Settings.modelsDir -ItemType Directory -Force | Out-Null
+        Write-Log "Created models directory: $($script:Settings.modelsDir)"
+    }
 
     $config = Get-Content $ModelsCfgPath -Raw | ConvertFrom-Json
     $lines = [System.Collections.Generic.List[string]]::new()
 
     $lines.Add("[*]")
-    foreach ($prop in $config.defaults.PSObject.Properties) {
-        $lines.Add("$($prop.Name) = $($prop.Value)")
+    if ($config.defaults) {
+        foreach ($prop in $config.defaults.PSObject.Properties) {
+            $lines.Add("$($prop.Name) = $($prop.Value)")
+        }
     }
     $lines.Add("")
 
@@ -347,20 +426,36 @@ function Build-PresetsIni {
 
     $usedNames = @{}
     foreach ($file in $ggufFiles) {
-        $modelName = $file.BaseName -replace '-00001-of-\d{5}$', ''
-        if ($usedNames.ContainsKey($modelName)) { $modelName = "$($file.Directory.Name)-$modelName" }
+        $baseName = $file.BaseName -replace '-00001-of-\d{5}$', ''
+        $modelName = $baseName
+        if ($usedNames.ContainsKey($modelName)) { $modelName = "$($file.Directory.Name)-$baseName" }
+        $suffix = 2
+        while ($usedNames.ContainsKey($modelName)) {
+            $modelName = "$($file.Directory.Name)-$baseName-$suffix"
+            $suffix++
+        }
         $usedNames[$modelName] = $true
 
         $mergedParams = [ordered]@{}
-        foreach ($profile in $config.architectureProfiles) {
-            if ($file.FullName -match $profile.pattern) {
-                foreach ($prop in $profile.params.PSObject.Properties) { $mergedParams[$prop.Name] = $prop.Value }
-                break
+        if ($config.architectureProfiles) {
+            foreach ($profile in $config.architectureProfiles) {
+                if ($profile.pattern -and ($file.FullName -match $profile.pattern)) {
+                    if ($profile.params) {
+                        foreach ($prop in $profile.params.PSObject.Properties) {
+                            $mergedParams[$prop.Name] = $prop.Value
+                        }
+                    }
+                    break
+                }
             }
         }
-        foreach ($override in $config.modelOverrides.PSObject.Properties) {
-            if ($file.FullName -match [regex]::Escape($override.Name)) {
-                foreach ($prop in $override.Value.PSObject.Properties) { $mergedParams[$prop.Name] = $prop.Value }
+        if ($config.modelOverrides) {
+            foreach ($override in $config.modelOverrides.PSObject.Properties) {
+                if ($file.FullName -match [regex]::Escape($override.Name)) {
+                    foreach ($prop in $override.Value.PSObject.Properties) {
+                        $mergedParams[$prop.Name] = $prop.Value
+                    }
+                }
             }
         }
 
@@ -370,7 +465,7 @@ function Build-PresetsIni {
         $lines.Add("")
     }
 
-    Set-Content -Path $script:PresetsPath -Value $lines
+    Set-Content -Path $PresetsPath -Value $lines
     Write-Log "Generated presets.ini with $($ggufFiles.Count) model(s)."
 }
 
@@ -380,17 +475,22 @@ function Stop-ExistingServer {
         try { $script:ServerProcess.Kill($true) } catch {}
         $script:ServerProcess = $null
     }
-    $procs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue
-    if ($procs) {
-        Write-Log "Stopping llama-server process(es)..."
-        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Seconds 1
+    if ($script:Settings -and $script:Settings.llamaDir) {
+        $serverExe = Join-Path $script:Settings.llamaDir "llama-server.exe"
+        $procs = Get-Process -Name "llama-server" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $serverExe }
+        if ($procs) {
+            Write-Log "Stopping llama-server process(es) from $($script:Settings.llamaDir)..."
+            $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+        }
     }
 }
 
 function Start-Server {
     $serverExe = Join-Path $script:Settings.llamaDir "llama-server.exe"
-    if (-not (Test-Path $serverExe)) { throw "llama-server.exe not found at $serverExe" }
+    if (-not (Test-Path $serverExe)) {
+        throw "llama-server.exe not found at $serverExe. Verify 'buildTarget' in settings.json and check llamaherd.log."
+    }
 
     Stop-ExistingServer
     if (Test-Path $ServerLogPath) { Remove-Item $ServerLogPath -Force -ErrorAction SilentlyContinue }
@@ -402,7 +502,7 @@ function Start-Server {
     $serverArgs = [System.Collections.Generic.List[string]]@(
         "--host", $script:Settings.bindHost,
         "--port", "$port",
-        "--models-preset", "`"$($script:PresetsPath)`"",
+        "--models-preset", "`"$PresetsPath`"",
         "--models-max", "$($script:Settings.modelsMax)",
         "--sleep-idle-seconds", "$($script:Settings.sleepIdleSeconds)",
         "--log-colors", "off",
@@ -445,7 +545,7 @@ function Sync-ServerStatus {
 
     $cts = [System.Threading.CancellationTokenSource]::new(500)
     try {
-        $raw = $script:HttpClient.GetStringAsync("http://127.0.0.1:$($script:Settings.port)/models", $cts.Token).GetAwaiter().GetResult()
+        $raw = $script:HttpClient.GetStringAsync("http://$(Get-LocalHost):$($script:Settings.port)/models", $cts.Token).GetAwaiter().GetResult()
         $data = ($raw | ConvertFrom-Json).data
 
         $loading  = @($data | Where-Object { (Get-ModelStatusValue $_) -in @("loading", "downloading") })
@@ -488,7 +588,7 @@ function Invoke-UnloadModels {
             $payload = @{ model = $id } | ConvertTo-Json -Compress
             $content = [System.Net.Http.StringContent]::new($payload, [System.Text.Encoding]::UTF8, "application/json")
             try {
-                $resp = $script:HttpClient.PostAsync("http://127.0.0.1:$($script:Settings.port)/models/unload", $content).GetAwaiter().GetResult()
+                $resp = $script:HttpClient.PostAsync("http://$(Get-LocalHost):$($script:Settings.port)/models/unload", $content).GetAwaiter().GetResult()
                 try {
                     if (-not $resp.IsSuccessStatusCode) {
                         throw "HTTP $([int]$resp.StatusCode) ($($resp.ReasonPhrase))"
@@ -517,6 +617,16 @@ function Invoke-ReloadAll {
     Set-TrayState -State "Busy" -Tooltip "LlamaHerd: Reloading..." -MenuLabel "Status: Reloading config & models..."
     try {
         Load-Settings
+        if (-not (Test-Path $script:Settings.llamaDir)) {
+            New-Item -Path $script:Settings.llamaDir -ItemType Directory -Force | Out-Null
+        }
+        $serverExe     = Join-Path $script:Settings.llamaDir "llama-server.exe"
+        $target        = $script:Settings.buildTarget.Trim() -replace '^win-', ''
+        $localState    = Get-LocalUpdateState
+        $targetChanged = (-not $localState) -or ($localState.build_target -ne $target)
+        if (($targetChanged -or -not (Test-Path $serverExe)) -and $script:Settings.enableAutoUpdate) {
+            $null = Update-LlamaBinaries -Internal
+        }
         Build-PresetsIni
         Start-Server
         Show-Balloon "LlamaHerd" "Config and models reloaded."
@@ -544,7 +654,7 @@ function Initialize-TrayUi {
     $script:MiStatus.Enabled = $false
 
     $miOpenUi = [System.Windows.Forms.ToolStripMenuItem]::new("Open Web UI")
-    $miOpenUi.Add_Click({ Start-Process "http://localhost:$($script:Settings.port)" })
+    $miOpenUi.Add_Click({ Start-Process "http://$(Get-LocalHost):$($script:Settings.port)" })
 
     $miCopyLan = [System.Windows.Forms.ToolStripMenuItem]::new("Copy LAN URL")
     $miCopyLan.Add_Click({
@@ -569,15 +679,24 @@ function Initialize-TrayUi {
     $miUpdate = [System.Windows.Forms.ToolStripMenuItem]::new("Check for Updates")
     $miUpdate.Add_Click({
         if ($script:IsBusy) { return }
-        $updated = Update-LlamaBinaries -NotifyIfCurrent
-        if ($updated -or $null -eq $script:ServerProcess -or $script:ServerProcess.HasExited) {
-            Build-PresetsIni
-            Start-Server
+        try {
+            Load-Settings
+            $updated = Update-LlamaBinaries -NotifyIfCurrent
+            if ($updated -or $null -eq $script:ServerProcess -or $script:ServerProcess.HasExited) {
+                Build-PresetsIni
+                Start-Server
+            }
         }
-        Sync-ServerStatus
+        catch {
+            Write-Log "Update action failed: $($_.Exception.Message)"
+            Show-Balloon "LlamaHerd" "Update failed. Check llamaherd.log." ([System.Windows.Forms.ToolTipIcon]::Error)
+        }
+        finally {
+            Sync-ServerStatus
+        }
     })
 
-	$miLogs = [System.Windows.Forms.ToolStripMenuItem]::new("Open Logs")
+    $miLogs = [System.Windows.Forms.ToolStripMenuItem]::new("Open Logs")
 
     $miLiveServer = [System.Windows.Forms.ToolStripMenuItem]::new("Live Console: llama-server")
     $miLiveServer.Add_Click({ Open-LiveLog -FilePath $ServerLogPath -Title "llama-server Live Log" })
@@ -617,7 +736,7 @@ function Initialize-TrayUi {
     ))
 
     $script:NotifyIcon.ContextMenuStrip = $menu
-    $script:NotifyIcon.Add_DoubleClick({ Start-Process "http://localhost:$($script:Settings.port)" })
+    $script:NotifyIcon.Add_DoubleClick({ Start-Process "http://$(Get-LocalHost):$($script:Settings.port)" })
 }
 
 # --- Main ---
@@ -652,7 +771,13 @@ try {
 }
 catch {
     Write-Log "Fatal error: $($_.Exception.Message)"
-    throw
+    [void][System.Windows.Forms.MessageBox]::Show(
+        "$($_.Exception.Message)`n`nCheck llamaherd.log for details.",
+        "LlamaHerd - Startup Error",
+        [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]::Error
+    )
+    exit 1
 }
 finally {
     if ($script:MutexOwned) {
