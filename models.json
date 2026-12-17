@@ -8,6 +8,7 @@
     "cache-type-v": "q8_0",
     "threads": 6,
     "jinja": "true",
+    "reasoning": "off",
     "temp": 0.85,
     "top-p": 0.95,
     "min-p": 0.05,
@@ -15,91 +16,39 @@
   },
   "architectureProfiles": [
     {
-      "pattern": "(?i)(26B-A4B|A4B|MoE)",
+      "pattern": "(?i)(-A\\d+B|\\b\\d+x\\d+B\\b|\\bMoE\\b)",
       "params": {
         "temp": 1.0,
-        "top-p": 0.95,
-        "top-k": 64,
-        "min-p": 0.05
+        "top-k": 64
       }
     },
     {
       "pattern": "(?i)31B",
       "params": {
         "temp": 1.0,
-        "top-p": 0.95,
-        "top-k": 64,
-        "min-p": 0.05
+        "top-k": 64
       }
     },
     {
       "pattern": "(?i)24B",
       "params": {
         "temp": 0.8,
-        "top-p": 0.95,
         "min-p": 0.08
-      }
-    },
-    {
-      "pattern": "(?i)(8B|Ministral)",
-      "params": {
-        "n-gpu-layers": 99,
-        "temp": 0.7,
-        "min-p": 0.05
       }
     }
   ],
   "modelOverrides": {
     "Omega-Arsenal-31B": {
-      "temp": 1.0,
-      "top-p": 0.92,
-      "top-k": 64,
-      "min-p": 0.05
+      "top-p": 0.92
     },
     "Serenity-26B-A4B": {
-      "temp": 1.0,
-      "top-p": 0.92,
-      "top-k": 64,
-      "min-p": 0.05
+      "top-p": 0.92
     },
     "Wicked-Stuff-26B-A4B": {
-      "temp": 1.0,
-      "top-p": 0.92,
-      "top-k": 64,
-      "min-p": 0.05
+      "top-p": 0.92
     },
     "Wicked-Tutu-31B": {
-      "temp": 1.0,
-      "top-p": 0.92,
-      "top-k": 64,
-      "min-p": 0.05
-    },
-    "Vesper-31B": {
-      "temp": 1.0,
-      "top-p": 0.95,
-      "top-k": 64,
-      "min-p": 0.05
-    },
-    "Artemis-31B": {
-      "temp": 1.0,
-      "top-p": 0.95,
-      "top-k": 64,
-      "min-p": 0.05
-    },
-    "Cydonia-24B": {
-      "temp": 0.8,
-      "top-p": 0.95,
-      "min-p": 0.08
-    },
-    "Magidonia-24B": {
-      "temp": 0.8,
-      "top-p": 0.95,
-      "min-p": 0.08
-    },
-    "Ministral-3-8B": {
-      "n-gpu-layers": 99,
-      "temp": 0.7,
-      "min-p": 0.05
+      "top-p": 0.92
     }
   }
 }
