@@ -8,7 +8,10 @@
     "cache-type-v": "q8_0",
     "threads": -1,
     "jinja": "true",
-    "reasoning": "off"
+    "temp": 0.85,
+    "top-p": 0.95,
+    "min-p": 0.05,
+    "repeat-penalty": 1.0
   },
   "architectureProfiles": [
     {
