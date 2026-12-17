@@ -90,6 +90,31 @@ function Open-WithEditor {
     }
 }
 
+function Open-LiveLog {
+    param(
+        [string]$FilePath,
+        [string]$Title = "LlamaHerd Live Log"
+    )
+    if (-not (Test-Path $FilePath)) {
+        Show-Balloon "LlamaHerd" "Log file not found: $(Split-Path $FilePath -Leaf)" ([System.Windows.Forms.ToolTipIcon]::Warning)
+        return
+    }
+
+    $escapedPath  = $FilePath.Replace("'", "''")
+    $escapedTitle = $Title.Replace("'", "''")
+    $cmd = "`$Host.UI.RawUI.WindowTitle = '$escapedTitle'; " +
+           "Write-Host 'Streaming: $escapedPath (Ctrl+C to stop)' -ForegroundColor Cyan; " +
+           "Get-Content -Path '$escapedPath' -Tail 100 -Wait"
+
+    try {
+        Start-Process -FilePath "pwsh.exe" -ArgumentList @("-NoLogo", "-NoExit", "-Command", $cmd)
+    }
+    catch {
+        Write-Log "Failed to open live console for '$FilePath': $($_.Exception.Message)"
+        Show-Balloon "LlamaHerd" "Could not launch PowerShell 7 console." ([System.Windows.Forms.ToolTipIcon]::Error)
+    }
+}
+
 # --- Tray Icons ---
 function New-StatusIcon {
     param([System.Drawing.Color]$BadgeColor)
@@ -552,11 +577,23 @@ function Initialize-TrayUi {
         Sync-ServerStatus
     })
 
-    $miLogs = [System.Windows.Forms.ToolStripMenuItem]::new("Open Logs")
-    $miLogManager = [System.Windows.Forms.ToolStripMenuItem]::new("LlamaHerd Log")
+	$miLogs = [System.Windows.Forms.ToolStripMenuItem]::new("Open Logs")
+
+    $miLiveServer = [System.Windows.Forms.ToolStripMenuItem]::new("Live Console: llama-server")
+    $miLiveServer.Add_Click({ Open-LiveLog -FilePath $ServerLogPath -Title "llama-server Live Log" })
+
+    $miLiveManager = [System.Windows.Forms.ToolStripMenuItem]::new("Live Console: LlamaHerd")
+    $miLiveManager.Add_Click({ Open-LiveLog -FilePath $LogPath -Title "LlamaHerd Live Log" })
+
+    $miLogManager = [System.Windows.Forms.ToolStripMenuItem]::new("LlamaHerd Log (Editor)")
     $miLogManager.Add_Click({ Open-WithEditor $LogPath })
-    $miLogServer = [System.Windows.Forms.ToolStripMenuItem]::new("llama-server Log")
+
+    $miLogServer = [System.Windows.Forms.ToolStripMenuItem]::new("llama-server Log (Editor)")
     $miLogServer.Add_Click({ Open-WithEditor $ServerLogPath })
+
+    $null = $miLogs.DropDownItems.Add($miLiveServer)
+    $null = $miLogs.DropDownItems.Add($miLiveManager)
+    $null = $miLogs.DropDownItems.Add([System.Windows.Forms.ToolStripSeparator]::new())
     $null = $miLogs.DropDownItems.Add($miLogManager)
     $null = $miLogs.DropDownItems.Add($miLogServer)
 
