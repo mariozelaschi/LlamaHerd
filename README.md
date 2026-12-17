@@ -1,6 +1,8 @@
 # LlamaHerd
 
-A lightweight Windows system tray wrapper for `llama.cpp` (CUDA 13.5 version) in multi-model router mode, written in PowerShell. It scans your local GGUF directory, builds `presets.ini` automatically, manages the server lifecycle, and keeps your llama.cpp and CUDA libreries up to date.
+A lightweight Windows system tray wrapper for `llama.cpp` (latest CUDA build) in multi-model router mode, written in PowerShell. It scans your local GGUF directory, builds `presets.ini` automatically, manages the server lifecycle, and keeps your `llama.cpp` and CUDA libraries up to date.
+
+> **Note:** The included `models.json` configuration is currently tailored for my specific setup, use case (storytelling) and models choice on an Intel i5-14400, 32 GB DDR5 RAM, nVidia GeForce RTX 2080 Ti (11 GB VRAM). Adjust `threads`, `ctx-size`, `fit-target`, `reasoning`, and sampling parameters to match your own hardware and workload.
 
 ## Requirements
 
@@ -12,7 +14,8 @@ A lightweight Windows system tray wrapper for `llama.cpp` (CUDA 13.5 version) in
 
 - **System tray monitoring**: Color-coded status badge (Blue: idle/sleeping, Green: model loaded, Yellow: busy/loading/updating, Red: server stopped/error). Double-click to open the Web UI.
 - **Automatic `presets.ini` generation**: Recursively scans your models folder for `.gguf` files (skipping `mmproj` and secondary split files) and merges global defaults, regex-based architecture profiles, and per-model overrides.
-- **Router controls**: Unload active models to free VRAM, copy the LAN URL to the clipboard, reload config/models on the fly, or jump straight into logs and config files from the tray menu.
+- **Router controls**: Unload active models to free VRAM, copy the LAN URL to the clipboard, reload config/models on the fly, or open config files directly from the tray menu.
+- **Live log viewer**: Stream `llama-server.log` or `llamaherd.log` in real time in a dedicated PowerShell console window, or open either log in your configured text editor.
 - **Auto-updater**: Pulls the latest Windows x64 CUDA build and `cudart` runtime from GitHub releases (tracking semantic tags via `nightly-tag.txt`).
 
 ## Configuration
@@ -41,9 +44,9 @@ Place `settings.json` and `models.json` in the same directory as `Start-LlamaHer
 
 Controls how `presets.ini` is generated:
 
-- `defaults`: Key-value pairs written under `[*]`.
-- `architectureProfiles`: Array of `{ "pattern": "regex", "params": { ... } }` matched against the full file path (first match wins).
-- `modelOverrides`: Object mapping a substring of the file path to specific parameter overrides (applied on top of architecture profiles).
+- `defaults`: Key-value pairs written under `[*]` and inherited by all models. The included defaults set a 32k context window (`ctx-size: 32768`), automatic VRAM/RAM splitting (`fit: on`, `fit-target: 1024`), Flash Attention with `q8_0` KV cache quantization, 6 CPU threads (matching the i5-14400 P-cores), reasoning disabled by default (`reasoning: off`, still overridable from the Web UI), and storytelling-friendly sampling (`repeat-penalty: 1.0`, `min-p: 0.05`, `top-p: 0.95`).
+- `architectureProfiles`: Array of `{ "pattern": "regex", "params": { ... } }` matched against the full file path (first match wins). Currently groups MoE models (matched first), 31B dense models, and 24B dense models.
+- `modelOverrides`: Object mapping a substring of the file path to specific parameter overrides (applied on top of architecture profiles) for models that require non-default settings.
 
 ## Usage
 
@@ -61,7 +64,7 @@ To launch LlamaHerd automatically with Windows, create a scheduled task in **Tas
 
 1. Open **Task Scheduler** and click **Create Task**.
 2. Under **General**, name the task (e.g., `LlamaHerd`) and check **Run with highest privileges**.
-3. Under **Triggers**, click **New** and set **Begin the task** to **At startup**.
+3. Under **Triggers**, click **New** and set **Begin the task** to **At log on**.
 4. Under **Actions**, click **New**:
    - **Program/script**: `pwsh.exe`
    - **Add arguments**: `-WindowStyle Hidden -File "C:\path\to\Start-LlamaHerd.ps1"`
@@ -73,5 +76,6 @@ To launch LlamaHerd automatically with Windows, create a scheduled task in **Tas
 - `Start-LlamaHerd.ps1` - Main script.
 - `settings.json` / `models.json` - User configuration.
 - `llamaherd.png` - Optional custom tray icon (falls back to a colored dot if missing).
-- `llamaherd.log` / `llama-server.log` - Manager and server logs (auto-trimmed).
+- `llamaherd.log` - Manager log (auto-trimmed).
+- `llama-server.log` - Server log (reset on each server start).
 - `update.json` - Tracks installed version and CUDA runtime fingerprint.
