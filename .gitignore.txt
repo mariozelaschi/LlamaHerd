@@ -1,0 +1,8 @@
+# Local user configuration
+settings.json
+models.json
+
+# Runtime state, generated presets, and logs
+presets.ini
+update.json
+*.log

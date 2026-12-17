@@ -1,0 +1,16 @@
+{
+  "llamaDir": "",
+  "modelsDir": "",
+  "buildTarget": "cpu-x64",
+  "editor": "notepad.exe",
+  "bindHost": "127.0.0.1",
+  "port": 8080,
+  "modelsMax": 1,
+  "sleepIdleSeconds": 1800,
+  "pollIntervalMs": 3000,
+  "apiKey": "",
+  "corsOrigins": "",
+  "enableAutoUpdate": true,
+  "githubRepo": "ggml-org/llama.cpp",
+  "githubToken": ""
+}

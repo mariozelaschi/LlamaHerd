@@ -1,0 +1,25 @@
+{
+  "defaults": {
+    "ctx-size": 32768,
+    "fit": "on",
+    "fit-target": 1024,
+    "flash-attn": "on",
+    "cache-type-k": "q8_0",
+    "cache-type-v": "q8_0",
+    "threads": -1,
+    "jinja": "true",
+    "reasoning": "off"
+  },
+  "architectureProfiles": [
+    {
+      "pattern": "(?i)(-A\\d+B|\\b\\d+x\\d+B\\b|\\bMoE\\b)",
+      "params": {
+        "temp": 1.0,
+        "top-p": 0.95,
+        "top-k": 64,
+        "min-p": 0.05
+      }
+    }
+  ],
+  "modelOverrides": {}
+}
